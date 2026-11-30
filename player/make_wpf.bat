@@ -1,6 +1,9 @@
 @echo off
-rem 编译 PBZPlayer.exe（WPF MediaElement 版，v0.5）
-rem .NET Framework 4 自带编译器 + GAC 定位 PresentationCore 等程序集
+rem Build PBZPlayer.exe (WPF MediaElement version).
+rem Uses the .NET Framework 4 C# compiler and locates PresentationCore etc. from the GAC.
+rem NOTE: keep this file ASCII-only with CRLF line endings. UTF-8 Chinese comments with
+rem LF-only endings get mis-parsed under a GBK console codepage (cmd splits the rem line
+rem and echoes "not recognized as an internal or external command"). v0.6.8 fixed.
 set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 if not exist "%CSC%" set CSC=C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe
 

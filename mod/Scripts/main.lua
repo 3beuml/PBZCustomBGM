@@ -86,6 +86,10 @@ local STR = {
         pct_saved     = '已保存低血阈值 %d%%（重启后生效于此值）',
         pct_ro        = '保存阈值失败：config.ini 不可写',
         lang_saved    = '界面语言已切换：%s（已保存，重启后保留）',
+        mode_file     = '模式：原方式（单文件）',
+        mode_pool     = '模式：歌单池（随机）',
+        mode_switched = '已切换：%s',
+        mode_noini    = '切换模式失败：player.ini 不可写',
         dash          = '-',
         vols_dash     = '音量：-', lowpct_dash = '低血阈值：-',
     },
@@ -127,6 +131,10 @@ local STR = {
         pct_saved     = 'Low-HP threshold saved: %d%% (kept after restart)',
         pct_ro        = 'Save failed: config.ini not writable',
         lang_saved    = 'Language switched: %s (saved, kept after restart)',
+        mode_file     = 'Mode: single file',
+        mode_pool     = 'Mode: playlist pool',
+        mode_switched = 'Switched: %s',
+        mode_noini    = 'Mode switch failed: player.ini not writable',
         dash          = '-',
         vols_dash     = 'Vol: -', lowpct_dash = 'Low-HP threshold: -',
     },
@@ -160,22 +168,39 @@ end
 refreshMediaIni()
 
 local files = { combat = 'combat.mp3', low = 'low.mp3', death = 'death.mp3', boss = nil }
+-- v0.6.8 模式：file=原方式（[files] 单文件）/ pool=歌单池（[playlist] 文件夹）
+local mediaMode = 'file'
+local poolFiles = { combat = nil, low = nil, death = nil, boss = nil }
 local function syncFilesFromIni()
     local f = mediaIni.files or mediaIni
     files.combat = f.combat or 'combat.mp3'
     files.low    = f.low    or 'low.mp3'
     files.death  = f.death  or 'death.mp3'
     files.boss   = f.boss   -- 空/未配置 = 决战曲沿用低血曲（mediaFile 内回落）
+    local pl = mediaIni.playlist or {}
+    mediaMode = (pl.mode == 'pool') and 'pool' or 'file'
+    poolFiles.combat = pl.combat
+    poolFiles.low    = pl.low
+    poolFiles.death  = pl.death
+    poolFiles.boss   = pl.boss
 end
 syncFilesFromIni()
 
 local function mediaFile(key)
-    local v = files[key]
-    if not v or v == '' then
-        -- 决战曲未单独配置时先用低血曲的歌（v0.6.4 过渡约定）
-        if key == 'boss' then v = files.low end
-        if not v or v == '' then return nil end
+    local v
+    if mediaMode == 'pool' then
+        -- 池子模式：优先 [playlist]，该触发没配就回落 [files]（与播放器侧同口径）
+        v = poolFiles[key]
+        if not v or v == '' then v = (key == 'boss') and files.low or files[key] end
+    else
+        v = files[key]
+        if not v or v == '' then
+            -- 决战曲未单独配置时先用低血曲的歌（v0.6.4 过渡约定）
+            if key == 'boss' then v = files.low end
+            if not v or v == '' then return nil end
+        end
     end
+    if not v or v == '' then return nil end
     if v:match('^[A-Za-z]:') or v:sub(1, 2) == '\\\\' or v:sub(1, 1) == '/' then
         return v -- 绝对路径
     end
@@ -411,11 +436,13 @@ local function filesStatus()
     local now = os.time()
     if now - existAt >= 2 then
         existAt = now
+        -- v0.6.8：用 pathExists（文件或文件夹都算存在）。
+        -- 旧版用 fileExists，歌单池填的是文件夹 → 被误判成"缺失"，面板显示 ×。
         existCache = {
-            combat = CFG.fileExists(mediaFile('combat')),
-            low    = CFG.fileExists(mediaFile('low')),
-            death  = CFG.fileExists(mediaFile('death')),
-            boss   = CFG.fileExists(mediaFile('boss')),
+            combat = CFG.pathExists(mediaFile('combat')),
+            low    = CFG.pathExists(mediaFile('low')),
+            death  = CFG.pathExists(mediaFile('death')),
+            boss   = CFG.pathExists(mediaFile('boss')),
         }
     end
     return existCache
@@ -551,6 +578,53 @@ local function toggleLang()
     -- 面板标题在 Register 时固定，运行期切换下次重启后标题跟随
     flashMsg(L('lang_saved', opt.lang == 'zh' and '中文' or 'English'))
     log('界面语言 -> ' .. opt.lang .. '（已写回 config.ini）')
+end
+
+-- v0.6.8 模式切换（F7「模式」按钮）：
+-- 在原方式（[files] 单文件）与歌单池（[playlist] 文件夹）之间二选一。
+-- 写回 player.ini 的 [playlist] Mode 键（持久化）+ 发 reload=1 让播放器立即重读（不重启游戏）。
+local function saveMediaMode(mode)
+    local path = MEDIA .. 'player.ini'
+    local f = io.open(path, 'r')
+    if not f then
+        -- player.ini 缺失：重建最小可用文件（保留默认单文件路径）
+        local w = io.open(path, 'w')
+        if not w then return false end
+        w:write('[files]\ncombat = combat.mp3\nlow = low.mp3\ndeath = death.mp3\n\n[playlist]\nMode = ' .. mode .. '\nrecursive = 1\n')
+        w:close()
+        return true
+    end
+    local body = f:read('*a')
+    f:close()
+    -- 已有 Mode 行 → 精确替换；没有 [playlist] 段 → 整体补上
+    local newBody, n = body:gsub('([Mm]ode%s*=%s*)[%w]+', '%1' .. mode)
+    if n == 0 then
+        if body:lower():find('%[playlist%]') then
+            newBody = body:gsub('(%[playlist%][^\n]*\n)', '%1Mode = ' .. mode .. '\n', 1)
+        else
+            newBody = body .. '\n[playlist]\nMode = ' .. mode .. '\nrecursive = 1\n'
+        end
+    end
+    local w = io.open(path, 'w')
+    if not w then return false end
+    w:write(newBody)
+    w:close()
+    return true
+end
+
+local function toggleMediaMode()
+    local nextMode = (mediaMode == 'pool') and 'file' or 'pool'
+    if not saveMediaMode(nextMode) then
+        flashMsg(L('mode_noini'))
+        log('切换模式失败：player.ini 不可写')
+        return
+    end
+    mediaMode = nextMode
+    mediaIniAt = 0          -- 强制下一拍重读 player.ini
+    pendingReload = true    -- 发 reload=1 → 播放器立即重读（不重启游戏）
+    local label = (nextMode == 'pool') and L('mode_pool') or L('mode_file')
+    flashMsg(L('mode_switched', label))
+    log('播放模式 -> ' .. nextMode .. '（已写回 player.ini 并发 reload）')
 end
 
 local launchCooldown = 0
@@ -810,6 +884,7 @@ function updateMenu()
     ui.SetButtonLabel('custombgm', 'pv_low',    L('pv', L('pv_low')))
     ui.SetButtonLabel('custombgm', 'pv_death',  L('pv', L('pv_death')))
     ui.SetButtonLabel('custombgm', 'pv_boss',   L('pv', L('pv_boss')))
+    ui.SetButtonLabel('custombgm', 'mode', (mediaMode == 'pool') and L('mode_pool') or L('mode_file'))
     ui.SetButtonLabel('custombgm', 'vol_down', L('vol_down'))
     ui.SetButtonLabel('custombgm', 'vol_up',   L('vol_up'))
     ui.SetButtonLabel('custombgm', 'vol_save', L('vol_save'))
@@ -832,8 +907,10 @@ local function previewFile(key)
         return
     end
     -- 文件夹（歌单池）也允许试播：播放器侧会随机抽一首
-    local looksDir = p:sub(-1) == '\\' or p:sub(-1) == '/'
-    if not looksDir and not CFG.fileExists(p) then
+    -- v0.6.8：改用 pathExists —— 旧版靠"结尾有没有分隔符"猜是不是文件夹，
+    -- 配成 low = D:\Music\pool（没写尾部反斜杠）就猜错 → 闪"试播失败：找不到"，
+    -- 但播放器侧 Directory.Exists 认这个路径、其实能正常抽曲，自相矛盾。
+    if not CFG.pathExists(p) then
         flashMsg(L('pv_fail', p))
         log('试播失败：找不到 ' .. tostring(p))
         return
@@ -884,6 +961,8 @@ if ui then
         { type = 'button', id = 'death',  label = L('death_on'), onClick = function() sw.death = not sw.death; log('开关: 死亡曲 = ' .. tostring(sw.death)) end },
         { type = 'button', id = 'lowsticky', label = L('sticky_on'), onClick = function() sw.lowSticky = not sw.lowSticky; log('开关: 低血粘滞(播到战斗结束) = ' .. tostring(sw.lowSticky)) end },
         { type = 'button', id = 'boss', label = L('boss_on'), onClick = function() sw.boss = not sw.boss; log('开关: 决战曲 = ' .. tostring(sw.boss)) end },
+        { type = 'separator' },
+        { type = 'button', id = 'mode', label = L('mode_file'), onClick = function() toggleMediaMode() end },
         { type = 'separator' },
         { type = 'button', id = 'pv_combat', label = L('pv', L('pv_combat')), onClick = function() previewFile('combat') end },
         { type = 'button', id = 'pv_low',    label = L('pv', L('pv_low')), onClick = function() previewFile('low') end },
@@ -969,5 +1048,5 @@ end
 -- 主循环
 --------------------------------------------------
 LoopInGameThreadWithDelay(opt.pollMs, tick)
-log('loaded v0.6.7！音乐目录：' .. MEDIA .. '；菜单键：' .. opt.menuKey .. '；轮询：' .. opt.pollMs .. 'ms；低血阈值=' .. opt.lowPct .. '%；决战阈值=' .. opt.bossPct .. '%；死亡延时=' .. tostring(opt.deathHold) .. 's；语言=' .. opt.lang)
+log('loaded v0.6.8！音乐目录：' .. MEDIA .. '；菜单键：' .. opt.menuKey .. '；轮询：' .. opt.pollMs .. 'ms；低血阈值=' .. opt.lowPct .. '%；决战阈值=' .. opt.bossPct .. '%；死亡延时=' .. tostring(opt.deathHold) .. 's；语言=' .. opt.lang)
 log('战斗/低血/死亡触发=哨兵只读；音乐=PBZPlayer.exe（PBZMusic 目录）')

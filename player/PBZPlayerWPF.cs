@@ -11,6 +11,11 @@
 // v0.6.7（11-18）：
 //   - 支持 state.txt 的 reload=1 行：重读 player.ini（此前"重载音乐配置"按钮只刷 Lua 侧显示，
 //     播放器启动后从不重读 ini，换歌必须重启进程——11-18 白天班实锤修复）
+// v0.6.8（11-29，响应 Nexus #1194 评论"smart shuffle / better playlist detection"）：
+//   - 智能随机：洗牌袋轮换（一个周期内每首放一遍，不连播同曲）；旧代码每次 new Random(DateTime.Now.Ticks)
+//     → 同一毫秒量级的触发会拿到相同种子抽出同一首，且完全无"不重复"记忆
+//   - 歌单池循环不再原地重播同一首：一首放完自动抽下一首（单文件仍是原地循环）
+//   - 递归扫描子文件夹（[playlist] recursive，默认 1；0=只扫该层）+ 20 秒扫描缓存 + 2 万首上限保护
 // 支持：mp3 / wav / wma / m4a / aac / flac（ogg 不支持）
 // 新增（相对 v0.5）：
 //   - 每类曲目独立音量（[volumes] combat/low/death，0~100）+ 全局音量（global，可被菜单实时改）
@@ -60,7 +65,31 @@ namespace PBZCustomBGM
         static string lastOpen;             // 上一次处理的 open= 目标（null=无）
         static bool lastReload;             // reload=1 行的上升沿检测（true→false 之间只触发一次重读）
         static bool loopMode, onceMode, previewMode;
-        static string currentLoopFile;
+        static string currentLoopFile;      // 当前循环的文件（池子里已选定的那首）
+        static bool currentLoopIsPool;      // 当前循环来自歌单池 → 一首放完自动换下一首
+        static string currentPoolSource;    // 当前循环的来源配置（文件夹路径），换曲时重新抽
+
+        // v0.6.8 模式切换（F7 面板「模式」按钮）：
+        //   file = 原方式：走 [files] 里的单文件（默认，老配置零影响）
+        //   pool = 评论方式：走 [playlist] 里的文件夹池；某个触发在 [playlist] 没配就回落 [files]
+        // 两种配置各存一份，切换只动 Mode 一个键，不丢任何人的配置。
+        static string playlistMode = "file";                                  // "file" | "pool"
+        static readonly System.Collections.Generic.Dictionary<string, string> poolPaths
+            = new System.Collections.Generic.Dictionary<string, string>();    // [playlist] low/combat/death/boss
+
+        // v0.6.8 歌单池：洗牌袋 + 扫描缓存
+        // 旧实现每次抽曲都 new Random(DateTime.Now.Ticks)：短时间内的多次调用会拿到同一个种子
+        // → 抽出同一首（实测 40 次抽 5 首出现成串重复）；而且没有任何"不重复"记忆。
+        static readonly Random rnd = new Random();               // 单实例复用，别每次 new
+        static readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>> poolCache
+            = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>();
+        static readonly System.Collections.Generic.Dictionary<string, DateTime> poolCacheAt
+            = new System.Collections.Generic.Dictionary<string, DateTime>();
+        static readonly System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>> bags
+            = new System.Collections.Generic.Dictionary<string, System.Collections.Generic.List<string>>();
+        const double PoolCacheSeconds = 20.0;   // 池子内容缓存：避免每次触发都重扫大目录
+        const int PoolMaxFiles = 20000;         // 安全上限：超大目录不至于把触发卡住
+        static bool playlistRecursive = true;   // [playlist] recursive：是否扫描子文件夹（v0.6.8 默认开）
 
         // 淡入淡出状态机（100ms/步 ×4 ≈ 0.4s）
         static int fadeDir = 0;          // -1 淡出, +1 淡入, 0 无
@@ -132,7 +161,7 @@ namespace PBZCustomBGM
             // 标准 WPF 上下文：没有 Application 时 MediaElement 音频管线会静默失效（v0.2 教训）
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             LoadIni();
-            Log("started (MediaElement v0.6.7+focus-guard), baseDir=" + baseDir);
+            Log("started (MediaElement v0.6.8+focus-guard), baseDir=" + baseDir);
 
             var window = new Window
             {
@@ -259,6 +288,8 @@ namespace PBZCustomBGM
             try { if (media != null && media.Source != null) { media.Stop(); media.Source = null; } } catch { }
             loopMode = false; onceMode = false; previewMode = false;
             currentLoopFile = null;
+            currentLoopIsPool = false;
+            currentPoolSource = null;
             fadeDir = 0; fadeLevel = 1.0; pendingAfterFade = null;
         }
 
@@ -314,13 +345,28 @@ namespace PBZCustomBGM
 
         static void ApplyState(string s)
         {
-            if (s == "combat") SwitchMedia(PickMedia(combatPath), "combat", false);
-            else if (s == "low") SwitchMedia(PickMedia(lowPath), "low", false);
-            else if (s == "death") SwitchMedia(PickMedia(deathPath), "death", true);
-            else if (s == "boss") SwitchMedia(PickMedia(string.IsNullOrEmpty(bossPath) ? lowPath : bossPath), "boss", false);
+            if (s == "combat") PlayType(ResolveForMode("combat", combatPath), "combat", false);
+            else if (s == "low") PlayType(ResolveForMode("low", lowPath), "low", false);
+            else if (s == "death") PlayType(ResolveForMode("death", deathPath), "death", true);
+            else if (s == "boss")
+            {
+                // 决战曲留空 = 沿用低血曲：两种模式各自回落，不能把 file/pool 混起来
+                string bossVal = string.IsNullOrEmpty(bossPath) ? lowPath : bossPath;
+                if (playlistMode == "pool")
+                {
+                    string poolBoss;
+                    if (poolPaths.TryGetValue("boss", out poolBoss) && !string.IsNullOrEmpty(poolBoss))
+                        bossVal = poolBoss;
+                    else
+                        bossVal = ResolveForMode("low", lowPath); // 池子没配 boss → 用低血曲当前模式的歌源
+                }
+                PlayType(bossVal, "boss", false);
+            }
             else
             {
                 // explore / stop / off：淡出后停
+                currentLoopIsPool = false;
+                currentPoolSource = null;
                 if (media != null && media.Source != null)
                 {
                     pendingAfterFade = delegate { HardStop(); };
@@ -328,6 +374,30 @@ namespace PBZCustomBGM
                 }
                 else HardStop();
             }
+        }
+
+        // 按配置项起播：区分「指向单个文件」和「指向歌单池文件夹」，
+        // 池子要记住来源，循环时一首放完才好接着抽下一首（v0.6.8）。
+        static void PlayType(string cfgPath, string key, bool once)
+        {
+            string resolved = Resolve(cfgPath);
+            bool isPool = false;
+            try { isPool = !string.IsNullOrEmpty(resolved) && Directory.Exists(resolved); } catch { }
+            SwitchMedia(PickMedia(cfgPath), key, once);
+            currentPoolSource = isPool ? resolved : null;
+            currentLoopIsPool = isPool && !once;
+        }
+
+        // v0.6.8 模式生效入口：返回该触发在当前模式下真正要用的配置值。
+        //   Mode = file → 用 [files]（老方式）
+        //   Mode = pool → 优先用 [playlist]，该触发在 [playlist] 留空则回落 [files]
+        // 这样「只让战斗用池子、其他保持单文件」这种混合用法也成立。
+        static string ResolveForMode(string key, string fileVal)
+        {
+            if (playlistMode != "pool") return fileVal;
+            string poolVal;
+            if (poolPaths.TryGetValue(key, out poolVal) && !string.IsNullOrEmpty(poolVal)) return poolVal;
+            return fileVal; // 池子没配 → 回落原方式，不会变成静音
         }
 
         static void SwitchMedia(string file, string key, bool once)
@@ -381,7 +451,6 @@ namespace PBZCustomBGM
             }
             catch (Exception e) { Log("DoOpen error: " + e.Message); }
         }
-
         static void StartPreview(string file)
         {
             try
@@ -395,6 +464,8 @@ namespace PBZCustomBGM
                     if (media.Source != null) { media.Stop(); media.Source = null; }
                     loopMode = false; onceMode = false; previewMode = true;
                     currentLoopFile = null;
+                    currentLoopIsPool = false;
+                    currentPoolSource = null;
                     media.Source = new Uri(f, UriKind.Absolute);
                     media.Volume = 0;
                     media.Play();
@@ -418,6 +489,20 @@ namespace PBZCustomBGM
                 }
                 if (loopMode)
                 {
+                    // v0.6.8：歌单池循环 → 一首放完抽下一首（洗牌袋保证一个周期内不重复），
+                    // 单文件配置仍走原地重播（老行为不变）。
+                    if (currentLoopIsPool)
+                    {
+                        string next = PickMedia(currentPoolSource);
+                        if (!string.IsNullOrEmpty(next))
+                        {
+                            DoOpen(next, false);
+                            currentLoopIsPool = true;
+                            return;
+                        }
+                        // 池子读不到了（目录被删/移走）→ 退回原地循环，别变成静音
+                        Log("pool gone, fallback to in-place loop: " + currentPoolSource);
+                    }
                     media.Position = TimeSpan.Zero;
                     media.Play();
                     return;
@@ -431,25 +516,121 @@ namespace PBZCustomBGM
 
         static readonly string[] MediaExts = { "*.mp3", "*.wav", "*.flac", "*.wma", "*.m4a", "*.aac" };
 
+        // 解析一个配置项：文件 → 原样返回；文件夹 → 从池子里"智能随机"抽一首（v0.6.8）
         static string PickMedia(string p)
         {
             if (string.IsNullOrEmpty(p)) return null;
-            string f = (!Path.IsPathRooted(p)) ? Path.Combine(baseDir, p) : p;
+            string f = Resolve(p);
             try
             {
-                if (Directory.Exists(f))
-                {
-                    var list = new System.Collections.Generic.List<string>();
-                    foreach (var pat in MediaExts)
-                        try { list.AddRange(Directory.GetFiles(f, pat)); } catch { }
-                    if (list.Count == 0) return null;
-                    var rnd = new Random(unchecked((int)DateTime.Now.Ticks));
-                    return list[rnd.Next(list.Count)];
-                }
+                if (Directory.Exists(f)) return PickFromPool(f);
                 if (File.Exists(f)) return f;
             }
             catch { }
             return null;
+        }
+
+        // 歌单池：扫描（带缓存 + 递归）→ 洗牌袋抽签
+        static string PickFromPool(string dir)
+        {
+            var list = GetPoolFiles(dir);
+            if (list == null || list.Count == 0) return null;
+            return DrawFromBag(dir, list);
+        }
+
+        // 洗牌袋（shuffle bag）：把池子里的曲目打乱成一袋，一张张抽；
+        // 抽空再重新洗一袋。保证「一个周期内每首各放一遍、不连播同曲」，
+        // 这正是评论里要的 smart shuffle，比"随机取一首"体感好得多。
+        static string DrawFromBag(string dir, System.Collections.Generic.List<string> list)
+        {
+            System.Collections.Generic.List<string> bag;
+            if (!bags.TryGetValue(dir, out bag) || bag == null || bag.Count == 0)
+            {
+                bag = new System.Collections.Generic.List<string>(list);
+                Shuffle(bag);
+                // 上一袋的最后一首如果是这袋的第一首 → 交换一下，避免跨袋连播同一首
+                if (bag.Count > 1 && currentLoopIsPool && !string.IsNullOrEmpty(currentLoopFile)
+                    && string.Equals(bag[bag.Count - 1], currentLoopFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    string tmp = bag[bag.Count - 1];
+                    bag[bag.Count - 1] = bag[0];
+                    bag[0] = tmp;
+                }
+                bags[dir] = bag;
+            }
+            string pick = bag[bag.Count - 1];
+            bag.RemoveAt(bag.Count - 1);
+            return pick;
+        }
+
+        static void Shuffle(System.Collections.Generic.List<string> list)
+        {
+            for (int i = list.Count - 1; i > 0; i--)
+            {
+                int j = rnd.Next(i + 1);
+                string t = list[i]; list[i] = list[j]; list[j] = t;
+            }
+        }
+
+        // 扫描池子（20 秒缓存；[playlist] recursive=1 时含子文件夹）
+        static System.Collections.Generic.List<string> GetPoolFiles(string dir)
+        {
+            System.Collections.Generic.List<string> cached;
+            DateTime at;
+            if (poolCache.TryGetValue(dir, out cached) && poolCacheAt.TryGetValue(dir, out at)
+                && (DateTime.UtcNow - at).TotalSeconds < PoolCacheSeconds)
+                return cached;
+
+            var list = new System.Collections.Generic.List<string>();
+            try
+            {
+                // v0.6.8：是否递归子文件夹（旧版只扫一层，歌按文件夹分类的用户会漏歌）
+                var opt = playlistRecursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+                foreach (var pat in MediaExts)
+                {
+                    try { list.AddRange(Directory.GetFiles(dir, pat, opt)); }
+                    catch { }
+                    if (list.Count >= PoolMaxFiles) break;
+                }
+                // 去重（理论上不会重，但递归 + 多个 pattern 出意外时兜一下）
+                if (list.Count > 1)
+                {
+                    var seen = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var uniq = new System.Collections.Generic.List<string>(list.Count);
+                    foreach (var s in list) if (seen.Add(s)) uniq.Add(s);
+                    list = uniq;
+                }
+                if (list.Count > PoolMaxFiles)
+                {
+                    list.RemoveRange(PoolMaxFiles, list.Count - PoolMaxFiles);
+                    Log("pool too large, capped at " + PoolMaxFiles + ": " + dir);
+                }
+                if (list.Count == 0) Log("pool empty: " + dir);
+                else Log("pool scan (" + (playlistRecursive ? "recursive" : "top-level") + "): " + list.Count + " track(s) in " + dir);
+            }
+            catch (Exception e) { Log("pool scan error: " + e.Message); }
+
+            poolCache[dir] = list;
+            poolCacheAt[dir] = DateTime.UtcNow;
+            // 只有池子内容【真的变了】才让洗牌袋作废。
+            // 早期写法是无条件 bags.Remove(dir)：20 秒缓存一过期就重洗，
+            // 长战斗里会把"每首各放一遍"的保证切碎（袋子刚抽一半就被重置）。
+            System.Collections.Generic.List<string> prevBag;
+            if (!bags.TryGetValue(dir, out prevBag) || prevBag == null)
+            {
+                // 没有袋子（首次 / 已被抽空）→ 无需作废，下次抽签自然重洗
+            }
+            else
+            {
+                // 把当前袋子里剩下的曲目与最新扫描结果比对：出现新曲目才重洗
+                bool changed = false;
+                foreach (var f in list)
+                {
+                    if (!prevBag.Contains(f)) { changed = true; break; }
+                }
+                if (changed) bags.Remove(dir);
+            }
+            return list;
         }
 
         // ---------------- 系统文件 ----------------
@@ -528,6 +709,9 @@ namespace PBZCustomBGM
                 // 默认值
                 combatPath = "combat.wav"; lowPath = "low.wav"; deathPath = "death.wav"; bossPath = null;
                 volCombat = 0.8; volLow = 0.9; volDeath = 1.0; volBoss = 0.9; globalVol = 100;
+                playlistRecursive = true;
+                playlistMode = "file";       // 默认原方式：老配置零影响
+                poolPaths.Clear();
                 if (!File.Exists(f)) { Log(IniFile + " not found, using defaults"); return; }
                 string section = "";
                 foreach (var raw in File.ReadAllLines(f))
@@ -551,6 +735,25 @@ namespace PBZCustomBGM
                         else if (k == "death") deathPath = v;
                         else if (k == "boss") bossPath = v;
                     }
+                    else if (section == "playlist")
+                    {
+                        // v0.6.8：歌单池配置 + 模式开关
+                        //   Mode     = file | pool  （F7「模式」按钮写回本键）
+                        //   low/combat/death/boss = 文件夹路径（留空 = 该触发回落 [files]）
+                        //   recursive = 1/0 是否扫子文件夹
+                        if (k == "mode")
+                        {
+                            playlistMode = (v.ToLowerInvariant() == "pool") ? "pool" : "file";
+                        }
+                        else if (k == "recursive")
+                        {
+                            playlistRecursive = (v != "0");
+                        }
+                        else
+                        {
+                            poolPaths[k] = v;
+                        }
+                    }
                     else if (section == "volumes")
                     {
                         if (double.TryParse(v, out d))
@@ -571,10 +774,11 @@ namespace PBZCustomBGM
                     int d;
                     if (int.TryParse(File.ReadAllText(vo).Trim(), out d) && d >= 0 && d <= 100) globalVol = d;
                 }
-                Log(string.Format("files: combat={0} low={1} death={2} boss={3} | vol c/l/d/b/g={4}/{5}/{6}/{7}/{8}%",
+                Log(string.Format("files: combat={0} low={1} death={2} boss={3} | vol c/l/d/b/g={4}/{5}/{6}/{7}/{8}% | mode={9} playlist recursive={10}",
                     combatPath, lowPath, deathPath, bossPath,
                     (int)Math.Round(volCombat * 100), (int)Math.Round(volLow * 100),
-                    (int)Math.Round(volDeath * 100), (int)Math.Round(volBoss * 100), globalVol));
+                    (int)Math.Round(volDeath * 100), (int)Math.Round(volBoss * 100), globalVol,
+                    playlistMode, playlistRecursive ? 1 : 0));
             }
             catch (Exception e) { Log("LoadIni error: " + e.Message); }
         }
